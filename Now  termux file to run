@@ -1,0 +1,101 @@
+cat << 'EOF' > ~/patch_pw.sh
+#!/data/data/com.termux/files/usr/bin/bash
+set -e
+PKG="com.kukouri.wizworld"
+WORK="$HOME/pw_work"
+OUT="/sdcard/Download/pw_valmis.apk"
+echo "[1/5] Tarkistetaan tallennustila ja Shizuku..."
+if [ ! -r "/sdcard/Download" ]; then
+    termux-setup-storage
+    while [ ! -r "/sdcard/Download" ]; do sleep 1; done
+fi
+if [ -f "/sdcard/Download/rish" ] && [ -f "/sdcard/Download/rish_shizuku.dex" ]; then
+    cp /sdcard/Download/rish /sdcard/Download/rish_shizuku.dex "$HOME/"
+    sed -i 's/PKG=".*"/PKG="com.termux"/' "$HOME/rish"
+    chmod +x "$HOME/rish"
+fi
+rm -rf "$WORK"
+mkdir -p "$WORK/splits"
+cd "$WORK"
+echo "[2/5] Haetaan Pixel Worlds -asennustiedostot..."
+PATHS=$(pm path "$PKG" 2>/dev/null | grep '^package:' | sed 's/^package://g' | tr -d '\r' || true)
+if [ -z "$PATHS" ] && [ -x "$HOME/rish" ]; then
+    PATHS=$("$HOME/rish" -c "pm path $PKG" 2>/dev/null | grep '^package:' | sed 's/^package://g' | tr -d '\r' || true)
+fi
+if [ -n "$PATHS" ]; then
+    echo "Kopioidaan asennetun pelin APK-osat..."
+    for p in $PATHS; do
+        cp "$p" "$WORK/splits/" 2>/dev/null || "$HOME/rish" -c "cat \"$p\"" > "$WORK/splits/$(basename "$p")"
+    done
+else
+    FOUND=$(find /sdcard/Download -maxdepth 2 -type f \( -iname "*wizworld*" -o -iname "*pixel*worlds*" -o -iname "*pixelworlds*" \) ! -iname "*valmis*" ! -iname "*merged*" | head -n 1)
+    if [ -z "$FOUND" ]; then
+        echo "VIRHE: Pixel Worldsia ei löytynyt asennettuna eikä Download-kansiosta!"
+        echo "Varmista että peli on asennettuna ja Shizukun rish-tiedostot ovat Download-kansiossa."
+        exit 1
+    fi
+    echo "Löytyi tiedosto: $FOUND"
+    case "$FOUND" in
+        *.apk) cp "$FOUND" "$WORK/splits/base.apk" ;;
+        *.xapk|*.apks|*.apkm|*.zip) unzip -q "$FOUND" "*.apk" -d "$WORK/splits/" ;;
+    esac
+fi
+SPLIT_COUNT=$(find "$WORK/splits" -name "*.apk" | wc -l)
+if [ "$SPLIT_COUNT" -eq 0 ]; then
+    echo "VIRHE: Yhtään APK-tiedostoa ei löytynyt."
+    exit 1
+fi
+echo "[3/5] Yhdistetään APK-osat ($SPLIT_COUNT kpl)..."
+if [ "$SPLIT_COUNT" -eq 1 ]; then
+    cp "$WORK/splits/"*.apk "$WORK/merged.apk"
+else
+    EDITOR_URL=$(curl -sL https://api.github.com/repos/REAndroid/APKEditor/releases/latest | grep -oE 'https://[^"]+\.jar' | head -n 1)
+    wget -qO "$WORK/APKEditor.jar" "$EDITOR_URL"
+    java -jar "$WORK/APKEditor.jar" m -i "$WORK/splits" -o "$WORK/merged.apk"
+fi
+echo "[4/5] Ajetaan RKPairip-paikkaus..."
+if ! command -v rkpairip >/dev/null 2>&1 && [ ! -f "$WORK/RKPairip/RKPairip.py" ]; then
+    if ! pip install --upgrade rkpairip >/dev/null 2>&1; then
+        git clone --depth 1 https://github.com/TechnoIndian/RKPairip.git "$WORK/RKPairip"
+        pip install -r "$WORK/RKPairip/requirements.txt" >/dev/null 2>&1 || true
+    fi
+fi
+set +e
+if command -v rkpairip >/dev/null 2>&1; then
+    printf "\n\n\n\n" | rkpairip -i "$WORK/merged.apk"
+elif [ -f "$WORK/RKPairip/RKPairip.py" ]; then
+    printf "\n\n\n\n" | python3 "$WORK/RKPairip/RKPairip.py" -i "$WORK/merged.apk"
+else
+    echo "VIRHE: RKPairip-työkalua ei saatu asennettua."
+    exit 1
+fi
+set -e
+PATCHED=$(find "$WORK" -type f -name "*.apk" ! -name "merged.apk" ! -path "*/splits/*" -printf "%T@ %p\n" | sort -nr | head -n 1 | cut -d' ' -f2-)
+if [ -z "$PATCHED" ] || [ ! -s "$PATCHED" ]; then
+    echo "VIRHE: RKPairip ei tuottanut paikattua APK-tiedostoa. Liitä yllä oleva virheteksti tänne!"
+    exit 1
+fi
+echo "[5/5] Kohdistetaan, allekirjoitetaan ja asennetaan..."
+if command -v zipalign >/dev/null 2>&1; then
+    zipalign -f -p 4 "$PATCHED" "$WORK/aligned.apk"
+else
+    cp "$PATCHED" "$WORK/aligned.apk"
+fi
+rm -f "$WORK/debug.keystore"
+keytool -genkeypair -noprompt -keystore "$WORK/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android,O=Android,C=US" >/dev/null 2>&1
+apksigner sign --ks "$WORK/debug.keystore" --ks-pass pass:android --key-pass pass:android --out "$OUT" "$WORK/aligned.apk"
+if [ -x "$HOME/rish" ]; then
+    echo "Poistetaan vanha asennus ja asennetaan paikattu versio Shizukulla..."
+    "$HOME/rish" -c "pm uninstall $PKG" >/dev/null 2>&1 || true
+    SIZE=$(wc -c < "$OUT")
+    if "$HOME/rish" -c "pm install -r -i com.android.vending -S $SIZE" < "$OUT"; then
+        echo "VALMIS! Pixel Worlds on asennettu Play Kaupan nimissä."
+    else
+        echo "Asennus Shizukulla epäonnistui. Valmis tiedosto on silti tallessa: $OUT"
+    fi
+else
+    echo "VALMIS! Allekirjoitettu APK on polussa: $OUT"
+    echo "Vie Shizukusta rish ja rish_shizuku.dex Download-kansioon ja aja: bash ~/patch_pw.sh"
+fi
+EOF
+chmod +x ~/patch_pw.sh && bash ~/patch_pw.sh
